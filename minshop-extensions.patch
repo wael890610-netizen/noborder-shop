@@ -1,0 +1,443 @@
+diff --git a/migrations/0040_extensions.sql b/migrations/0040_extensions.sql
+new file mode 100644
+index 0000000..522be62
+--- /dev/null
++++ b/migrations/0040_extensions.sql
+@@ -0,0 +1,13 @@
++CREATE TABLE IF NOT EXISTS extensions (
++  id          TEXT PRIMARY KEY,
++  name        TEXT NOT NULL UNIQUE,
++  description TEXT NOT NULL DEFAULT '',
++  version     TEXT NOT NULL,
++  status      TEXT NOT NULL DEFAULT 'undeployed'
++              CHECK (status IN ('undeployed', 'enabled', 'disabled')),
++  css_code    TEXT NOT NULL DEFAULT '',
++  js_code     TEXT NOT NULL DEFAULT '',
++  html_code   TEXT NOT NULL DEFAULT '',
++  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
++  uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
++);
+diff --git a/src/features/extensions/db.ts b/src/features/extensions/db.ts
+new file mode 100644
+index 0000000..370f861
+--- /dev/null
++++ b/src/features/extensions/db.ts
+@@ -0,0 +1,62 @@
++import type { ExtensionPackage } from './package';
++
++export type ExtensionStatus = 'undeployed' | 'enabled' | 'disabled';
++
++export interface ExtensionRow {
++  id: string;
++  name: string;
++  description: string;
++  version: string;
++  status: ExtensionStatus;
++  css_code: string;
++  js_code: string;
++  html_code: string;
++  uploaded_at: string;
++}
++
++/** Same name = upgrade in place; status and load order are preserved. */
++export async function saveExtension(db: D1Database, ext: ExtensionPackage): Promise<void> {
++  await db
++    .prepare(
++      `INSERT INTO extensions (id, name, description, version, css_code, js_code, html_code)
++       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
++       ON CONFLICT(name) DO UPDATE SET
++         description = excluded.description, version = excluded.version,
++         css_code = excluded.css_code, js_code = excluded.js_code,
++         html_code = excluded.html_code, uploaded_at = datetime('now')`,
++    )
++    .bind(`ext_${crypto.randomUUID()}`, ext.name, ext.description, ext.version, ext.css, ext.js, ext.html)
++    .run();
++}
++
++export async function listExtensions(db: D1Database) {
++  const { results } = await db
++    .prepare(
++      'SELECT id, name, description, version, status, uploaded_at FROM extensions ORDER BY uploaded_at DESC',
++    )
++    .all<Pick<ExtensionRow, 'id' | 'name' | 'description' | 'version' | 'status' | 'uploaded_at'>>();
++  return results;
++}
++
++/** Oldest first, so upgrading one never changes the order CSS and JS load in. */
++export async function enabledExtensions(db: D1Database) {
++  const { results } = await db
++    .prepare(
++      `SELECT id, css_code, js_code, html_code FROM extensions
++       WHERE status = 'enabled' ORDER BY created_at, id`,
++    )
++    .all<Pick<ExtensionRow, 'id' | 'css_code' | 'js_code' | 'html_code'>>();
++  return results;
++}
++
++export function getExtension(db: D1Database, id: string) {
++  return db.prepare('SELECT * FROM extensions WHERE id = ?1').bind(id).first<ExtensionRow>();
++}
++
++export async function setExtensionStatus(db: D1Database, id: string, status: ExtensionStatus) {
++  await db.prepare('UPDATE extensions SET status = ?2 WHERE id = ?1').bind(id, status).run();
++}
++
++export async function removeExtension(db: D1Database, id: string) {
++  await db.prepare('DELETE FROM extensions WHERE id = ?1').bind(id).run();
++}
+diff --git a/src/features/extensions/inject.ts b/src/features/extensions/inject.ts
+new file mode 100644
+index 0000000..f8bdbe1
+--- /dev/null
++++ b/src/features/extensions/inject.ts
+@@ -0,0 +1,16 @@
++/**
++ * Extensions run only on these pages. Login, account, checkout, payment, order
++ * and admin pages are left out so uploaded code never sees what is typed there.
++ */
++export function allowsExtensions(url: URL): boolean {
++  const path = url.pathname;
++  if (url.searchParams.has('noext')) return false; // safe mode
++  return (
++    ['/', '/products', '/search', '/cart'].includes(path) ||
++    ['/products/', '/categories/', '/pages/'].some((prefix) => path.startsWith(prefix))
++  );
++}
++
++/** Stop code from closing its own <style>/<script> tag early. */
++export const inlineSafe = (code: string, tag: 'style' | 'script') =>
++  code.replace(new RegExp(`</(?=${tag})`, 'gi'), '<\\/');
+diff --git a/src/features/extensions/package.test.ts b/src/features/extensions/package.test.ts
+new file mode 100644
+index 0000000..f1570ce
+--- /dev/null
++++ b/src/features/extensions/package.test.ts
+@@ -0,0 +1,26 @@
++import { describe, it, expect } from 'vitest';
++import { strToU8, zipSync } from 'fflate';
++import { readPackage, writePackage } from './package';
++
++const manifest = strToU8('{"name":"Top Bar","version":"1.0.0"}');
++
++describe('extension packages', () => {
++  it('round-trips through export', () => {
++    const ext = readPackage(zipSync({ 'manifest.json': manifest, 'style.css': strToU8('a{}') }));
++    const out = writePackage(ext);
++    expect(out.filename).toBe('top-bar-v1.0.0.zip');
++    expect(readPackage(out.bytes)).toEqual(ext);
++  });
++
++  it('accepts a zipped folder', () => {
++    const zip = zipSync({ 'bar/manifest.json': manifest, 'bar/script.js': strToU8('1') });
++    expect(readPackage(zip).js).toBe('1');
++  });
++
++  it('rejects bad packages', () => {
++    expect(() => readPackage(strToU8('nope'))).toThrow();
++    expect(() => readPackage(zipSync({ 'manifest.json': manifest }))).toThrow(/Add/);
++    const huge = zipSync({ 'manifest.json': manifest, 'script.js': new Uint8Array(2_000_000) });
++    expect(() => readPackage(huge)).toThrow(/1 MB/);
++  });
++});
+diff --git a/src/features/extensions/package.ts b/src/features/extensions/package.ts
+new file mode 100644
+index 0000000..23d2ac9
+--- /dev/null
++++ b/src/features/extensions/package.ts
+@@ -0,0 +1,80 @@
++// Pure ZIP <-> extension conversion (no bindings, so vitest can load it).
++import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
++
++export const MAX_ZIP_BYTES = 512 * 1024;
++// One extension is one D1 row (2 MB maximum), so stay well below that.
++const MAX_UNPACKED_BYTES = 1024 * 1024;
++const FILES = ['manifest.json', 'style.css', 'snippet.html', 'script.js'];
++
++export interface ExtensionPackage {
++  name: string;
++  version: string;
++  description: string;
++  css: string;
++  html: string;
++  js: string;
++}
++
++export function readPackage(bytes: Uint8Array): ExtensionPackage {
++  if (bytes.length > MAX_ZIP_BYTES) throw new Error('The ZIP is larger than 512 KB.');
++
++  let total = 0;
++  let entries: Record<string, Uint8Array>;
++  try {
++    entries = unzipSync(bytes, {
++      // Runs before decompression, so oversized and unknown files are never inflated.
++      filter: (file) => {
++        const base = file.name.split('/').pop() ?? '';
++        if (file.name.startsWith('__MACOSX/') || !FILES.includes(base)) return false;
++        total += file.originalSize;
++        if (total > MAX_UNPACKED_BYTES) throw new Error('too large');
++        return true;
++      },
++    });
++  } catch {
++    throw new Error('Not a valid ZIP, or its files are larger than 1 MB unpacked.');
++  }
++
++  // Accept files at the top level or inside one folder (how most tools zip a folder).
++  const manifests = Object.keys(entries).filter((p) => p.split('/').pop() === 'manifest.json');
++  if (manifests.length !== 1) throw new Error('The ZIP needs exactly one manifest.json.');
++  const prefix = manifests[0].slice(0, -'manifest.json'.length);
++  const read = (file: string) => (entries[prefix + file] ? strFromU8(entries[prefix + file]) : '');
++
++  let manifest: Record<string, unknown>;
++  try {
++    manifest = JSON.parse(read('manifest.json').replace(/^\uFEFF/, ''));
++  } catch {
++    throw new Error('manifest.json is not valid JSON.');
++  }
++  const text = (key: string) => {
++    const value = manifest?.[key];
++    return typeof value === 'string' ? value.trim() : '';
++  };
++  const name = text('name');
++  const version = text('version');
++  if (!name || name.length > 80) throw new Error('manifest.json needs a "name" (1-80 characters).');
++  if (!/^[0-9A-Za-z.+-]{1,32}$/.test(version)) {
++    throw new Error('manifest.json needs a "version" such as "1.0.0".');
++  }
++
++  const css = read('style.css');
++  const html = read('snippet.html');
++  const js = read('script.js');
++  if (!css && !html && !js) throw new Error('Add style.css, snippet.html or script.js.');
++
++  return { name, version, description: text('description').slice(0, 300), css, html, js };
++}
++
++export function writePackage(ext: ExtensionPackage) {
++  const { name, version, description, css, html, js } = ext;
++  const files: Record<string, Uint8Array> = {
++    'manifest.json': strToU8(JSON.stringify({ name, version, description }, null, 2)),
++  };
++  if (css) files['style.css'] = strToU8(css);
++  if (html) files['snippet.html'] = strToU8(html);
++  if (js) files['script.js'] = strToU8(js);
++
++  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'extension';
++  return { filename: `${slug}-v${version}.zip`, bytes: zipSync(files) };
++}
+diff --git a/src/layouts/AdminLayout.astro b/src/layouts/AdminLayout.astro
+index dccd6a3..2129946 100644
+--- a/src/layouts/AdminLayout.astro
++++ b/src/layouts/AdminLayout.astro
+@@ -19,7 +19,8 @@ type Section =
+   | 'pages'
+   | 'navigation'
+   | 'shipping'
+-  | 'settings';
++  | 'settings'
++  | 'extensions';
+ 
+ interface Props {
+   title?: string;
+@@ -55,6 +56,7 @@ const nav: { key: Section; label: string; href: string }[] = [
+   { key: 'shipping', label: 'Shipping', href: '/admin/shipping' },
+   { key: 'media', label: 'Media', href: '/admin/media' },
+   { key: 'settings', label: 'Settings', href: '/admin/settings' },
++  { key: 'extensions', label: 'Extensions', href: '/admin/extensions' },
+ ];
+ // Label of the section we're on — shown in the collapsed mobile disclosure.
+ const currentLabel = nav.find((n) => n.key === active)?.label ?? 'Menu';
+diff --git a/src/layouts/Layout.astro b/src/layouts/Layout.astro
+index faa4590..03e6eb0 100644
+--- a/src/layouts/Layout.astro
++++ b/src/layouts/Layout.astro
+@@ -8,6 +8,8 @@ import { getEmailProvider } from '../features/email';
+ import { buildShellModel } from '../features/storefront/shell';
+ import StoreHeader from '#theme/Header.astro';
+ import StoreFooter from '#theme/Footer.astro';
++import { enabledExtensions } from '../features/extensions/db';
++import { allowsExtensions, inlineSafe } from '../features/extensions/inject';
+ import '../styles/global.css';
+ 
+ interface Props {
+@@ -67,6 +69,16 @@ const origin = publicOrigin(Astro.url.origin, env.CANONICAL_ORIGIN);
+ const canonical = canonicalOverride ?? new URL(Astro.url.pathname, origin).href;
+ const ogImage = image ? new URL(image, origin).href : undefined;
+ 
++// A failure here (e.g. migration not applied) must never take the store down.
++let extensions: Awaited<ReturnType<typeof enabledExtensions>> = [];
++if (allowsExtensions(Astro.url)) {
++  try {
++    extensions = await enabledExtensions(env.DB);
++  } catch (error) {
++    console.error(JSON.stringify({ event: 'extensions_load_failed', message: String(error) }));
++  }
++}
++
+ // The header and footer are store-owned, so they receive a model rather than
+ // request context. Built from values middleware already loaded — no extra D1
+ // read, on routes (checkout, pay) least able to afford one.
+@@ -129,6 +141,9 @@ const shell = buildShellModel({
+       document.addEventListener('load', finishImageFade, true);
+       document.addEventListener('error', finishImageFade, true);
+     </script>
++    {extensions.map((ext) => ext.css_code && (
++      <style is:inline data-extension={ext.id} set:html={inlineSafe(ext.css_code, 'style')} />
++    ))}
+   </head>
+   <body class="flex min-h-screen flex-col bg-paper text-ink antialiased">
+     <StoreHeader model={shell} />
+@@ -280,5 +295,12 @@ const shell = buildShellModel({
+         });
+       }
+     </script>
++
++    {extensions.map((ext) => ext.html_code && (
++      <div data-extension={ext.id} set:html={ext.html_code} />
++    ))}
++    {extensions.map((ext) => ext.js_code && (
++      <script is:inline data-extension={ext.id} set:html={inlineSafe(ext.js_code, 'script')} />
++    ))}
+   </body>
+ </html>
+diff --git a/src/pages/admin/extensions.astro b/src/pages/admin/extensions.astro
+new file mode 100644
+index 0000000..9fea417
+--- /dev/null
++++ b/src/pages/admin/extensions.astro
+@@ -0,0 +1,50 @@
++---
++import { env } from 'cloudflare:workers';
++import AdminLayout from '../../layouts/AdminLayout.astro';
++import { listExtensions } from '../../features/extensions/db';
++
++const error = Astro.url.searchParams.get('error');
++const saved = Astro.url.searchParams.get('saved');
++const extensions = await listExtensions(env.DB);
++const button = 'rounded-md border border-line px-3 py-1.5 text-sm hover:border-brand';
++---
++
++<AdminLayout title="Extensions" active="extensions">
++  <h1 class="mb-6 font-serif text-3xl tracking-tight">Extensions</h1>
++  {error && <p role="alert" class="mb-4 rounded-md bg-red-50 px-4 py-3 text-sm text-red-800">{error}</p>}
++  {saved && <p class="mb-4 rounded-md bg-green-50 px-4 py-3 text-sm text-green-800">
++    Saved.{saved === 'stale' && ' The cache was not cleared, so the store may take 10 minutes to update.'}
++  </p>}
++
++  <form method="post" action="/api/admin/extensions" enctype="multipart/form-data" class="mb-8 flex flex-wrap items-center gap-3">
++    <input type="hidden" name="_action" value="upload" />
++    <input type="file" name="file" accept=".zip" required />
++    <button class={button}>Upload ZIP</button>
++    <p class="w-full text-xs text-gray-500">
++      Upload only code you trust. A ZIP with an existing name replaces it at once, even when enabled.
++      If an extension breaks a page, add ?noext=1 to its address.
++    </p>
++  </form>
++
++  {extensions.length === 0 && <p class="text-sm text-gray-500">No extensions yet.</p>}
++  <ul class="space-y-3">
++    {extensions.map((ext) => (
++      <li class="rounded-md border border-line p-4">
++        <p class="font-medium">
++          {ext.name} <span class="text-sm text-gray-500">v{ext.version} · {ext.status.toUpperCase()}</span>
++        </p>
++        <p class="mb-3 text-sm text-gray-500">{ext.description}</p>
++        <div class="flex flex-wrap gap-2">
++          {(ext.status === 'enabled' ? ['disable', 'undeploy'] : ['enable', 'remove']).map((action) => (
++            <form method="post" action="/api/admin/extensions">
++              <input type="hidden" name="_action" value={action} />
++              <input type="hidden" name="id" value={ext.id} />
++              <button class={`${button} capitalize`}>{action}</button>
++            </form>
++          ))}
++          <a class={button} href={`/api/admin/extensions/export?id=${ext.id}`} download>Download ZIP</a>
++        </div>
++      </li>
++    ))}
++  </ul>
++</AdminLayout>
+diff --git a/src/pages/api/admin/extensions.ts b/src/pages/api/admin/extensions.ts
+new file mode 100644
+index 0000000..92a091e
+--- /dev/null
++++ b/src/pages/api/admin/extensions.ts
+@@ -0,0 +1,47 @@
++import type { APIRoute } from 'astro';
++import { env } from 'cloudflare:workers';
++import { MAX_ZIP_BYTES, readPackage } from '../../../features/extensions/package';
++import {
++  removeExtension,
++  saveExtension,
++  setExtensionStatus,
++} from '../../../features/extensions/db';
++import { CACHE_TAG } from '../../../features/cache/tags';
++import { purgeCacheTags } from '../../../features/cache/purge';
++
++export const prerender = false;
++
++const STATUS = { enable: 'enabled', disable: 'disabled', undeploy: 'undeployed' } as const;
++
++// POST /api/admin/extensions  (_action = upload | enable | disable | undeploy | remove)
++export const POST: APIRoute = async ({ request, redirect }) => {
++  const form = await request.formData();
++  const action = String(form.get('_action'));
++  const id = String(form.get('id') ?? '');
++
++  try {
++    if (action === 'upload') {
++      const file = form.get('file');
++      if (!(file instanceof File) || file.size === 0) throw new Error('Choose a .zip file.');
++      if (file.size > MAX_ZIP_BYTES) throw new Error('The ZIP is larger than 512 KB.');
++      await saveExtension(env.DB, readPackage(new Uint8Array(await file.arrayBuffer())));
++    } else if (action === 'remove') {
++      await removeExtension(env.DB, id);
++    } else if (action === 'enable' || action === 'disable' || action === 'undeploy') {
++      await setExtensionStatus(env.DB, id, STATUS[action]);
++    } else {
++      throw new Error('Unknown action.');
++    }
++  } catch (error) {
++    const message = error instanceof Error ? error.message : 'Something went wrong.';
++    return redirect(`/admin/extensions?error=${encodeURIComponent(message)}`, 303);
++  }
++
++  try {
++    await purgeCacheTags([CACHE_TAG.shell]);
++  } catch {
++    // Already saved and logged; a cached page expires within 10 minutes.
++    return redirect('/admin/extensions?saved=stale', 303);
++  }
++  return redirect('/admin/extensions?saved=1', 303);
++};
+diff --git a/src/pages/api/admin/extensions/export.ts b/src/pages/api/admin/extensions/export.ts
+new file mode 100644
+index 0000000..e0e7fac
+--- /dev/null
++++ b/src/pages/api/admin/extensions/export.ts
+@@ -0,0 +1,26 @@
++import type { APIRoute } from 'astro';
++import { env } from 'cloudflare:workers';
++import { getExtension } from '../../../../features/extensions/db';
++import { writePackage } from '../../../../features/extensions/package';
++
++export const prerender = false;
++
++// GET /api/admin/extensions/export?id=ext_…
++export const GET: APIRoute = async ({ url }) => {
++  const row = await getExtension(env.DB, url.searchParams.get('id') ?? '');
++  if (!row) return new Response('Not found', { status: 404 });
++  const { filename, bytes } = writePackage({
++    name: row.name,
++    version: row.version,
++    description: row.description,
++    css: row.css_code,
++    html: row.html_code,
++    js: row.js_code,
++  });
++  return new Response(new Uint8Array(bytes), {
++    headers: {
++      'content-type': 'application/zip',
++      'content-disposition': `attachment; filename="${filename}"`,
++    },
++  });
++};
